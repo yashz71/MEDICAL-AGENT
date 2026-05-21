@@ -4,32 +4,18 @@ from langgraph.graph.message import add_messages
 from langgraph.graph import END
 from langchain_core.messages import AIMessage
 
+from agent.utils.state import AgentState
 from agent.utils.subgraphs.prompts import agent_prompt
 import agent.startup.mcp as mcp
 
-
-class SubgraphState(TypedDict):
-    messages: Annotated[list[BaseMessage], add_messages]
-    summary: str
-
-    retries: int
-    retry_required: bool
-
-    ticker: str
-
-    hist_data: Optional[str]
-
-    excel_file: Optional[str]
-    error: Optional[str]
-    download_url: str
 
 
 # =========================================================
 # LLM NODE
 # =========================================================
-def call_model(state: SubgraphState):
+def call_model(state: AgentState):
 
-    print("--- HISTORICAL DATA AGENT ACTIVE ---")
+    print("--- MEDICAL MCP AGENT ACTIVE ---")
 
     agent_chain = agent_prompt | mcp.hist_model_with_tools
 
@@ -47,7 +33,7 @@ def call_model(state: SubgraphState):
     }
 
 
-def should_continue(state: SubgraphState):
+def should_continue(state: AgentState):
 
     last_message = state["messages"][-1]
 

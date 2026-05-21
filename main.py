@@ -1,232 +1,456 @@
 # main.py
 from contextlib import asynccontextmanager
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form, BackgroundTasks
-import shutil
-from fastapi.responses import FileResponse
-import os
-import uuid
-from pydantic import BaseModel
-from agent.utils.subgraphs.graph import build_general_subgraph
-from services.multimodal_rag import ingest_pdf_to_pgvector
 from typing import Optional
+import os
+import shutil
+import uuid
+
+from fastapi import (
+    FastAPI,
+    HTTPException,
+    UploadFile,
+    File,
+    Form
+)
+
+from fastapi.responses import FileResponse
+
+from pydantic import BaseModel
+
+# =========================================================
+# LANGGRAPH
+# =========================================================
+
+from langgraph.checkpoint.postgres.aio import (
+    AsyncPostgresSaver
+)
+
+from langgraph.types import Command
+
+# =========================================================
+# APP IMPORTS
+# =========================================================
+
+from agent.utils.config import NEON_DATABASE_URL
+
+from agent.utils.workflow import build_workflow
+
+from agent.utils.subgraphs.graph import (
+    build_general_subgraph
+)
+
 from agent.startup.mcp import initialize_mcp
 
-# LangGraph Imports
-from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
-from agent.utils.config import NEON_DATABASE_URL
-from agent.utils.workflow import build_workflow  # Import your StateGraph
+from services.multimodal_rag import (
+    ingest_pdf_to_pgvector
+)
 
-# --- Global Graph Instance ---
-# We define this globally so the API routes can access the compiled graph
+# =========================================================
+# GLOBALS
+# =========================================================
+
 agent_app = None
 
+UPLOAD_DIR = "temp_uploads"
+EXPORT_DIR = "exports"
 
-# --- Lifespan: The "Mac-Friendly" Connection Manager ---
+os.makedirs(UPLOAD_DIR, exist_ok=True)
+os.makedirs(EXPORT_DIR, exist_ok=True)
+
+# =========================================================
+# LIFESPAN
+# =========================================================
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+
     global agent_app
-    # 1. Initialize the Async Checkpointer (Persistent Memory)
-    # Using 'autocommit=True' is a 2026 requirement for Neon/Postgres
+
     deps = await initialize_mcp()
+
     subgraph = build_general_subgraph(
         deps["tool_node"]
     )
 
-    workflow = build_workflow(
-        subgraph
-    )
+    workflow = build_workflow(subgraph)
 
-    async with AsyncPostgresSaver.from_conn_string(NEON_DATABASE_URL) as saver:
-        # 2. One-time setup (creates the checkpoint tables in Neon if they don't exist)
+    async with AsyncPostgresSaver.from_conn_string(
+        NEON_DATABASE_URL
+    ) as saver:
+
         await saver.setup()
-        # 3. Compile the graph WITH the checkpointer
-        agent_app = workflow.compile(checkpointer=saver)
 
-        print("🚀 Wealth Advisor Agent is Online & Connected to Neon")
-        yield  # The FastAPI server runs here
+        agent_app = workflow.compile(
+            checkpointer=saver
+        )
 
-    print("🔌 Shutting down and closing connections...")
+        print(
+            "🚀 Medical Multi-Agent System Online"
+        )
+
+        yield
+
+    print("🔌 Closing Connections...")
 
 
-app = FastAPI(title="AI Wealth Advisor", lifespan=lifespan)
+# =========================================================
+# FASTAPI APP
+# =========================================================
+
+app = FastAPI(
+    title="Medical Multi-Agent System",
+    lifespan=lifespan
+)
+
+# =========================================================
+# API MODELS
+# =========================================================
 
 
-# --- API Models ---
 class ChatInput(BaseModel):
     message: str
     thread_id: Optional[str] = None
 
 
-class ChatOutput(BaseModel):
-    answer: str
+
+class ResumeInput(BaseModel):
     thread_id: str
+    physician_feedback: str
+
+
+class ChatOutput(BaseModel):
+
+    answer: Optional[str] = None
+
+    thread_id: str
+
+    interrupted: bool = False
+
+    interrupt_data: Optional[dict] = None
+
     download_url: Optional[str] = None
 
 
+# =========================================================
+# HELPERS
+# =========================================================
+
 def extract_text(content):
+
+    if isinstance(content, str):
+        return content
+
     if isinstance(content, list):
-        return " ".join(x.get("text", "") for x in content if "text" in x)
-    return content
 
-# --- The Chat Endpoint ---
-@app.post("/chat", response_model=ChatOutput)
-async def chat_with_agent(
-        message: str = Form(...),
-        thread_id: str = Form(None),
-        file: Optional[UploadFile] = File(None)
+        return " ".join(
+            block.get("text", "")
+            for block in content
+            if isinstance(block, dict)
+        )
+
+    return str(content)
+
+
+def build_input_message(
+        message: str,
+        document_text: Optional[str] = None
 ):
-    thread_id = thread_id or str(uuid.uuid4())
-    config = {"configurable": {"thread_id": thread_id}}
 
-    file_path = None
+    if document_text:
 
-    try:
-        # 1. Handle optional file
-        if file:
-            file_extension = os.path.splitext(file.filename)[1]
-            local_filename = f"{uuid.uuid4()}{file_extension}"
-            file_path = os.path.join(UPLOAD_DIR, local_filename)
-
-            with open(file_path, "wb") as buffer:
-                shutil.copyfileobj(file.file, buffer)
-
-            # 🔥 async ingestion (DO NOT block chat)
-            result_parsed = await ingest_pdf_to_pgvector(file_path, thread_id)
-
-            parsed_text = "\n\n".join([
-                page.markdown for page in result_parsed.markdown.pages if page.markdown
-            ])
-            input_state = {
-                "messages": [
-                    (
-                        "user",
-                        f"""
-                   User question:
-                   {message}
-
-                   Document:
-                   {parsed_text}
-                   """
-                    )
-                ]
-            }
-            # 2. Run agent immediately
-            result = await agent_app.ainvoke(input_state, config=config)
-
-            final_answer = result["messages"][-1].content
-
-            return ChatOutput(answer=final_answer, thread_id=thread_id, )
-        input_state = {
+        return {
             "messages": [
                 (
                     "user",
                     f"""
-                           User question:
-                           {message}
+User question:
+{message}
 
-                           """
+Document:
+{document_text}
+"""
                 )
             ]
         }
 
-        result = await agent_app.ainvoke(input_state, config=config)
+    return {
+        "messages": [
+            (
+                "user",
+                f"""
+User question:
+{message}
+"""
+            )
+        ]
+    }
 
-        final_answer = result["messages"][-1].content
-        answer = extract_text(final_answer)
 
-        print(answer)
+# =========================================================
+# MAIN CHAT ENDPOINT
+# =========================================================
+# =========================================================
+# MAIN CHAT ENDPOINT
+# =========================================================
 
-        return ChatOutput(answer=answer, thread_id=thread_id, download_url=result.get("download_url"))
+@app.post("/chat")
+async def chat_with_agent(
+        message: Optional[str] = Form(None),
+        thread_id: Optional[str] = Form(None),
+):
+
+    global agent_app
+
+    if not message:
+        raise HTTPException(
+            status_code=400,
+            detail="message is required"
+        )
+
+    thread_id = thread_id or str(uuid.uuid4())
+
+    config = {
+        "configurable": {
+            "thread_id": thread_id
+        }
+    }
+
+    initial_state = {
+        "messages": [
+            ("user", message)
+        ]
+    }
+
+    try:
+
+        result = await agent_app.ainvoke(
+            initial_state,
+            config=config
+        )
+
+        state = await agent_app.aget_state(config)
+
+        # =================================================
+        # INTERRUPT DETECTION (ROBUST)
+        # =================================================
+
+        interrupt_obj = None
+
+        if isinstance(result, dict) and result.get("__interrupt__"):
+            interrupt_obj = result["__interrupt__"][0].value
+
+        is_interrupted = bool(interrupt_obj or state.next)
+
+        return {
+            "thread_id": thread_id,
+            "state": state.values,
+            "next": state.next,
+            "requires_input": is_interrupted,
+            "interrupt_message": interrupt_obj
+        }
 
     except Exception as e:
-        print(e)
-        raise HTTPException(status_code=500, detail=f"Agent Error: {str(e)}")
-
-    finally:
-        if file_path and os.path.exists(file_path):
-            os.remove(file_path)
+        raise HTTPException(status_code=500, detail=str(e))
 
 
-UPLOAD_DIR = "temp_uploads"
-os.makedirs(UPLOAD_DIR, exist_ok=True)
+@app.get("/get_state/{thread_id}")
+async def get_state(thread_id: str):
 
-ingestion_status = {}
+    config = {"configurable": {"thread_id": thread_id}}
 
+    try:
+
+        state = await agent_app.aget_state(config)
+
+        is_interrupted = state.next and len(state.next) > 0
+
+        return {
+            "state": state.values,
+            "next": state.next,
+            "requires_input": is_interrupted,
+            "current_step": state.values.get("current_step", "unknown")
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=404, detail=str(e))
+# =========================================================
+# RESUME INTERRUPTED WORKFLOW
+# =========================================================
+@app.post("/resume")
+async def resume_chat(data: ResumeInput):
+
+    config = {
+        "configurable": {
+            "thread_id": data.thread_id
+        }
+    }
+
+    try:
+
+        result = await agent_app.ainvoke(
+            Command(resume=data.physician_feedback),
+            config=config
+        )
+
+        state = await agent_app.aget_state(config)
+
+        interrupt_obj = None
+
+        if isinstance(result, dict) and result.get("__interrupt__"):
+            interrupt_obj = result["__interrupt__"][0].value
+
+        is_interrupted = bool(interrupt_obj or state.next)
+
+        return {
+            "state": state.values,
+            "next": state.next,
+            "requires_input": is_interrupted,
+            "interrupt_message": interrupt_obj
+        }
+
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+# INGEST ENDPOINT
+# =========================================================
 
 @app.post("/ingest")
 async def ingest_document(
         payload: ChatInput,
         file: UploadFile = File(...),
-        thread_id: str = Form(...),
+        thread_id: str = Form(...)
 ):
-    config = {"configurable": {"thread_id": thread_id}}
+
+    global agent_app
+
+    config = {
+        "configurable": {
+            "thread_id": thread_id
+        }
+    }
+
+    file_path = None
 
     try:
 
-        file_extension = os.path.splitext(file.filename)[1]
-        local_filename = f"{uuid.uuid4()}{file_extension}"
-        file_path = os.path.join(UPLOAD_DIR, local_filename)
+        file_extension = os.path.splitext(
+            file.filename
+        )[1]
+
+        local_filename = (
+            f"{uuid.uuid4()}{file_extension}"
+        )
+
+        file_path = os.path.join(
+            UPLOAD_DIR,
+            local_filename
+        )
 
         with open(file_path, "wb") as buffer:
             shutil.copyfileobj(file.file, buffer)
 
-        # 🔥 Mark as processing
-        ingestion_status[thread_id] = "processing"
+        result = await ingest_pdf_to_pgvector(
+            file_path,
+            thread_id
+        )
 
-        result = await ingest_pdf_to_pgvector(file_path, thread_id)
         parsed_text = "\n\n".join([
-            page.markdown for page in result.markdown.pages if page.markdown
+            page.markdown
+            for page in result.markdown.pages
+            if page.markdown
         ])
-        max_chars = 100000  # adjust depending on model
+
+        max_chars = 100000
 
         if len(parsed_text) > max_chars:
             parsed_text = parsed_text[:max_chars]
-        input_state = {
-            "messages": [
-                (
-                    "user",
-                    f"""
-        User question:
-        {payload.message}
 
-        Document:
-        {parsed_text}
-        """
-                )
-            ]
-        }
-        result = await agent_app.ainvoke(input_state, config=config)
+        input_state = build_input_message(
+            message=payload.message,
+            document_text=parsed_text
+        )
 
-        # Extract the last message content from the graph state
-        final_answer = result["messages"][-1].content
+        result = await agent_app.ainvoke(
+            input_state,
+            config=config
+        )
 
-        return ChatOutput(answer=final_answer, thread_id=thread_id)
+        if "__interrupt__" in result:
+
+            interrupt_data = (
+                result["__interrupt__"][0].value
+            )
+
+            return ChatOutput(
+                thread_id=thread_id,
+                interrupted=True,
+                interrupt_data=interrupt_data
+            )
+
+        final_message = result["messages"][-1]
+
+        answer = extract_text(
+            final_message.content
+        )
+
+        return ChatOutput(
+            answer=answer,
+            thread_id=thread_id
+        )
 
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Agent Error: {str(e)}")
+
+        raise HTTPException(
+            status_code=500,
+            detail=f"Agent Error: {str(e)}"
+        )
+
     finally:
-        if os.path.exists(file_path):
+
+        if file_path and os.path.exists(file_path):
             os.remove(file_path)
 
 
-EXPORT_DIR = "exports"
-
+# =========================================================
+# FILE DOWNLOAD
+# =========================================================
 
 @app.get("/download/{filename}")
 def download_file(filename: str):
-    file_path = os.path.join(EXPORT_DIR, filename)
+
+    file_path = os.path.join(
+        EXPORT_DIR,
+        filename
+    )
 
     if not os.path.exists(file_path):
-        return {"error": "File not found"}
+
+        return {
+            "error": "File not found"
+        }
 
     return FileResponse(
         path=file_path,
         filename=filename,
-        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        media_type=(
+            "application/"
+            "vnd.openxmlformats-officedocument."
+            "spreadsheetml.sheet"
+        )
     )
 
 
+# =========================================================
+# MAIN
+# =========================================================
+
 if __name__ == "__main__":
+
     import uvicorn
 
-    uvicorn.run("main:app", host="0.0.0.0", port=8000, reload=True)
+    uvicorn.run(
+        "main:app",
+        host="0.0.0.0",
+        port=8000,
+        reload=True
+    )

@@ -35,8 +35,14 @@ def build_general_subgraph(tool_node):
         should_continue,
         {
             "tools": "tools",
+
             END: END,
         }
+    )
+
+    general_subgraph.add_edge(
+        "tools",
+        "agent"
     )
 
     return general_subgraph.compile()
