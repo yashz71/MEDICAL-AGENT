@@ -1,4 +1,6 @@
 from langgraph.graph import END
+from langgraph.types import interrupt
+
 from agent.utils.state import AgentState
 from agent.utils.models.llm import model
 from agent.utils.tools.search import search_tool
@@ -46,39 +48,114 @@ def supervisor_router(state: AgentState):
     decision = router_model.invoke(
         f"""
         You are the supervisor of a medical
-        multi-agent diagnostic system.
-
-        Your role is to orchestrate the workflow.
+        multi-agent diagnostic workflow.
         
-        Available routes:
-
+        Your responsibility is ONLY to orchestrate
+        the workflow between agents.
+        
+        You must NEVER:
+        - answer medical questions yourself
+        - diagnose patients
+        - restart completed workflow stages
+        - loop endlessly between agents
+        
+        --------------------------------------------------
+        AVAILABLE ROUTES
+        --------------------------------------------------
+        
         1. diagnostic_agent
-           - initial patient interaction
-           - symptom collection
-           - asking medical intake questions
-           -user answers the questions
-           - interim care recommendations
-
+           Responsibilities:
+           - collect patient symptoms
+           - ask intake questions
+           - gather medical history
+           - provide interim care recommendations
+        
         2. physician_review
-           - human-in-the-loop validation
-           - physician approval/review
-           - escalation to doctor
-
+           Responsibilities:
+           - human-in-the-loop medical validation
+           - physician escalation/review
+        
         3. report_agent
+           Responsibilities:
            - generate final structured report
-           - summarize findings
-           - provide diagnostic summary
-
+           - summarize patient findings
+           - generate escalation summary
+        
         4. END
-           - workflow completed
-
-        Workflow Order:
-        supervisor
+           Responsibilities:
+           - terminate workflow after report generation
+        
+        --------------------------------------------------
+        WORKFLOW ORDER
+        --------------------------------------------------
+        
+        START
         -> diagnostic_agent
         -> physician_review
         -> report_agent
         -> END
-
+        
+        --------------------------------------------------
+        STRICT ROUTING RULES
+        --------------------------------------------------
+        
+        1. Route to diagnostic_agent ONLY if:
+           - patient intake is incomplete
+           - questions are still being asked
+           - interim care has not yet been generated
+        
+        2. Route to physician_review ONLY if:
+           - diagnostic_agent completed questioning
+           - interim care recommendation was generated
+        
+        3. Route to report_agent ONLY if:
+           - physician review is completed
+        
+        4. Route to END ONLY if:
+           - final report has been generated
+        
+        --------------------------------------------------
+        CRITICAL RULES
+        --------------------------------------------------
+        
+        - Never route back to diagnostic_agent
+          after physician_review has completed.
+        
+        - Never restart questioning after
+          report generation.
+        
+        - Never create loops between agents.
+        
+        - The workflow must terminate after:
+          report_agent -> END
+        
+        --------------------------------------------------
+        EXAMPLE
+        --------------------------------------------------
+        
+        Correct Flow:
+        
+        supervisor
+        -> diagnostic_agent
+        
+        diagnostic_agent
+        -> asks patient questions
+        -> receives user answers
+        -> generates interim care recommendation
+        
+        supervisor
+        -> physician_review
+        
+        physician_review completed
+        
+        supervisor
+        -> report_agent
+        
+        report_agent generates final report
+        
+        supervisor
+        -> END
+        
         Conversation:
         {messages}
         """
@@ -94,23 +171,24 @@ def route_supervisor(state: AgentState):
 
 
 def physician_review(state: AgentState):
-    """
-    Human-in-the-loop physician review.
-    Replace this later with:
-    interrupt()
-    or human approval workflow.
-    """
+    review = interrupt(
+        {
+            "type": "physician_review",
+            "message":
+                "Physician review required.",
+            "patient_data": state["messages"]
+        }
+    )
 
     return {
         "messages": [
             {
                 "role": "system",
-                "content": (
-                    "Physician review completed. "
-                    "Case validated by medical reviewer."
-                )
+                "content":
+                    f"Physician review completed: {review}"
             }
         ]
+
     }
 
 
@@ -136,15 +214,4 @@ def report_agent(state: AgentState):
     return {
         "messages": [response]
     }
-
-
-# =========================================================
-# REPORT ROUTING
-# =========================================================
-#
-# def report_should_continue(state: AgentState):
-#
-#     return "supervisor"
-#
-
 
