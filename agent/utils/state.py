@@ -12,8 +12,6 @@ class AgentState(TypedDict):
     # 'add_messages' is a built-in reducer. Instead of overwriting the messages list
     # every time a node returns new data, it cleanly appends the new messages.
     messages: Annotated[list[BaseMessage], add_messages]
-
-    # A crucial addition for long-running servers:
     summary: str
     next_agent: str
-    download_url: str
+    diagnostic_agent_end: bool

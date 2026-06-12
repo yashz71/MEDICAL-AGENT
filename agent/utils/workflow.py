@@ -1,6 +1,6 @@
 # agent/workflow.py
 from langgraph.graph import StateGraph, END, START
-from agent.utils.nodes import supervisor_router, tool_node, route_supervisor, physician_review, report_agent
+from agent.utils.nodes import supervisor_router, route_supervisor, physician_review, report_agent, verify_end_of_work
 from agent.utils.state import AgentState
 
 
@@ -14,11 +14,6 @@ def build_workflow(diagnostic_agent):
     workflow.add_node(
         "supervisor",
         supervisor_router
-    )
-
-    workflow.add_node(
-        "tools",
-        tool_node
     )
 
     workflow.add_node(
@@ -69,7 +64,18 @@ def build_workflow(diagnostic_agent):
     # =====================================================
     # PHYSICIAN REVIEW
     # =====================================================
+    workflow.add_conditional_edges(
+        "diagnostic_agent",
+        verify_end_of_work,
+        {
+            "physician_review":
+                "physician_review",
+            "END":
+            END
 
+
+        }
+    )
     workflow.add_edge(
         "physician_review",
         "supervisor"

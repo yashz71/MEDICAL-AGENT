@@ -11,15 +11,6 @@ from typing import Literal
 from pydantic import BaseModel
 
 
-# 1. Define the Tools and the ToolNode
-tools = [search_tool, finance_knowledge_base]
-tool_node = ToolNode(tools)
-
-# 2. Bind the tools to the model
-# This tells the LLM "You have these specific functions available"
-model_with_tools = model.bind_tools(tools)
-
-
 class RouterDecision(BaseModel):
     """
     Supervisor routing decision.
@@ -47,117 +38,182 @@ def supervisor_router(state: AgentState):
 
     decision = router_model.invoke(
         f"""
-        You are the supervisor of a medical
-        multi-agent diagnostic workflow.
-        
-        Your responsibility is ONLY to orchestrate
-        the workflow between agents.
-        
-        You must NEVER:
-        - answer medical questions yourself
-        - diagnose patients
-        - restart completed workflow stages
-        - loop endlessly between agents
-        
-        --------------------------------------------------
-        AVAILABLE ROUTES
-        --------------------------------------------------
-        
-        1. diagnostic_agent
-           Responsibilities:
-           - collect patient symptoms
-           - ask intake questions
-           - gather medical history
-           - provide interim care recommendations
-        
-        2. physician_review
-           Responsibilities:
-           - human-in-the-loop medical validation
-           - physician escalation/review
-        
-        3. report_agent
-           Responsibilities:
-           - generate final structured report
-           - summarize patient findings
-           - generate escalation summary
-        
-        4. END
-           Responsibilities:
-           - terminate workflow after report generation
-        
-        --------------------------------------------------
-        WORKFLOW ORDER
-        --------------------------------------------------
-        
-        START
-        -> diagnostic_agent
-        -> physician_review
-        -> report_agent
-        -> END
-        
-        --------------------------------------------------
-        STRICT ROUTING RULES
-        --------------------------------------------------
-        
-        1. Route to diagnostic_agent ONLY if:
-           - patient intake is incomplete
-           - questions are still being asked
-           - interim care has not yet been generated
-        
-        2. Route to physician_review ONLY if:
-           - diagnostic_agent completed questioning
-           - interim care recommendation was generated
-        
-        3. Route to report_agent ONLY if:
-           - physician review is completed
-        
-        4. Route to END ONLY if:
-           - final report has been generated
-        
-        --------------------------------------------------
-        CRITICAL RULES
-        --------------------------------------------------
-        
-        - Never route back to diagnostic_agent
-          after physician_review has completed.
-        
-        - Never restart questioning after
-          report generation.
-        
-        - Never create loops between agents.
-        
-        - The workflow must terminate after:
-          report_agent -> END
-        
-        --------------------------------------------------
-        EXAMPLE
-        --------------------------------------------------
-        
-        Correct Flow:
-        
-        supervisor
-        -> diagnostic_agent
-        
-        diagnostic_agent
-        -> asks patient questions
-        -> receives user answers
-        -> generates interim care recommendation
-        
-        supervisor
-        -> physician_review
-        
-        physician_review completed
-        
-        supervisor
-        -> report_agent
-        
-        report_agent generates final report
-        
-        supervisor
-        -> END
-        
-        Conversation:
-        {messages}
+        You are the Supervisor of a medical multi-agent workflow.
+
+Your ONLY responsibility is routing workflow execution between agents.
+
+You are NOT a doctor and must NEVER:
+
+* diagnose patients
+* answer medical questions
+* provide treatment recommendations
+* ask medical intake questions
+* generate reports
+
+You ONLY decide which agent should execute next.
+
+---
+
+## AVAILABLE AGENTS
+
+1. diagnostic_agent
+
+Responsibilities:
+
+* collect patient symptoms
+* gather medical history
+* ask follow-up questions
+* continue patient intake
+* generate interim care recommendations
+
+2. physician_review
+
+Responsibilities:
+
+* human physician validation
+* human review of collected information
+* approve or reject findings
+
+3. report_agent
+
+Responsibilities:
+
+* generate the final medical report
+* summarize collected information
+* produce physician-reviewed output
+
+4. END
+
+Responsibilities:
+
+* terminate workflow
+
+---
+
+## REQUIRED WORKFLOW
+
+The workflow MUST follow this exact order:
+
+START
+→ diagnostic_agent
+→ physician_review
+→ report_agent
+→ END
+
+No other workflow is allowed.
+
+---
+
+## DIAGNOSTIC AGENT BEHAVIOR
+
+The diagnostic_agent may require multiple interactions with the patient.
+
+Examples:
+
+diagnostic_agent
+→ asks questions
+
+Patient answers
+
+diagnostic_agent
+→ asks additional questions
+
+Patient answers
+
+diagnostic_agent
+→ asks additional questions
+
+Patient answers
+
+diagnostic_agent
+→ generates interim care recommendation
+
+Only AFTER the diagnostic_agent has:
+
+1. finished collecting information
+2. finished asking questions
+3. generated an interim care recommendation
+
+may the workflow proceed to physician_review.
+
+---
+
+## ROUTING RULES
+
+Route to diagnostic_agent when:
+
+* patient intake is incomplete
+* additional information is required
+* diagnostic_agent is still gathering information
+* interim care recommendation has NOT been generated
+
+Route to physician_review ONLY when:
+
+* diagnostic_agent has completed intake
+* diagnostic_agent has no remaining questions
+* interim care recommendation has been generated
+
+Route to report_agent ONLY when:
+
+* physician_review has completed
+
+Route to END ONLY when:
+
+* report_agent has generated the final report
+
+---
+
+## LOOP PREVENTION RULES
+
+Allowed loop:
+
+supervisor
+→ diagnostic_agent
+→ supervisor
+→ diagnostic_agent
+→ supervisor
+→ diagnostic_agent
+
+This loop is allowed ONLY while intake is incomplete.
+
+Forbidden loops:
+
+physician_review
+→ diagnostic_agent
+
+report_agent
+→ diagnostic_agent
+
+report_agent
+→ physician_review
+
+END
+→ anything
+
+---
+
+## CRITICAL DECISION RULE
+
+If there is any uncertainty about whether patient intake is complete:
+
+ALWAYS choose diagnostic_agent.
+
+Only choose physician_review when diagnostic_agent is clearly finished and has generated its interim care recommendation.
+
+---
+
+## OUTPUT
+
+Return ONLY one of:
+
+* diagnostic_agent
+* physician_review
+* report_agent
+* END
+
+Conversation:
+{messages}
+
         """
     )
 
@@ -167,7 +223,16 @@ def supervisor_router(state: AgentState):
 
 
 def route_supervisor(state: AgentState):
+
     return state["next_agent"]
+
+
+def verify_end_of_work(state: AgentState):
+
+    if state.get("diagnostic_agent_end", False):
+        return "physician_review"
+
+    return "END"
 
 
 def physician_review(state: AgentState):
@@ -187,7 +252,7 @@ def physician_review(state: AgentState):
                 "content":
                     f"Physician review completed: {review}"
             }
-        ]
+        ], state["diagnostic_agent_end"]: False
 
     }
 
